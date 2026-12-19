@@ -67,6 +67,10 @@ const (
 	// this many days with a strictly equivalent title is a re-issue. The
 	// largest offset observed in the 2026-07-20 batch was 8 days.
 	nearDateSkipWindowDays = 10
+	// Minimum length ratio for unlabelled containment in rule 3a so a short
+	// base title ("ASIA LEADS THE US") does not suppress a distinct sequel
+	// ("ASIA LEADS THE US - SOFTBANK SPECIAL").
+	reissueContainMinRatio = 0.70
 )
 
 // Filtered out before word-set comparison: template glue that inflates
@@ -156,6 +160,15 @@ func editionMarkerMismatch(a, b string) bool {
 	return nonEditionPrefixRe.MatchString(a) != nonEditionPrefixRe.MatchString(b)
 }
 
+// sequelMarkerRe matches a bonus-episode marker so a bonus follow-up ("PPF+
+// Bonus: X") is never suppressed by the main episode ("X") on the same or
+// nearby date.
+var sequelMarkerRe = regexp.MustCompile(`(?i)\bbonus\b`)
+
+func sequelMarkerMismatch(a, b string) bool {
+	return sequelMarkerRe.MatchString(a) != sequelMarkerRe.MatchString(b)
+}
+
 // longestCommonSubstringLen returns the length in runes of the longest common
 // substring of a and b (classic DP, rolling rows).
 func longestCommonSubstringLen(a, b string) int {
@@ -217,6 +230,36 @@ func strictTitleEquivalent(a, b string) bool {
 		return false
 	}
 	return nsa == nb || na == nsb || nsa == nsb
+}
+
+// reissueTitleEquivalent tightens strictTitleEquivalent for rule 3a (cross-date
+// re-issue matching, which has no guid evidence): a one-sided "bonus" marker
+// vetoes the match, and pure containment only counts when the length ratio is
+// at least reissueContainMinRatio OR the longer title carries a "Label: "
+// edition prefix whose remainder contains the shorter title (preserving BBC
+// World Service multi-segment re-issues while keeping sequels like
+// "ASIA LEADS THE US - SOFTBANK SPECIAL" distinct).
+func reissueTitleEquivalent(a, b string) bool {
+	if !strictTitleEquivalent(a, b) || sequelMarkerMismatch(a, b) {
+		return false
+	}
+	na, nb := normalizeTitleForOverlap(a), normalizeTitleForOverlap(b)
+	nsa := normalizeTitleForOverlap(stripTitlePrefix(a))
+	nsb := normalizeTitleForOverlap(stripTitlePrefix(b))
+	if na == nb || nsa == nb || na == nsb || nsa == nsb {
+		return true
+	}
+	// Only containment got us here.
+	shorter, longer, longerRaw := na, nb, b
+	if len([]rune(nb)) < len([]rune(na)) {
+		shorter, longer, longerRaw = nb, na, a
+	}
+	if float64(len([]rune(shorter)))/float64(len([]rune(longer))) >= reissueContainMinRatio {
+		return true
+	}
+	stripped := stripTitlePrefix(longerRaw)
+	return stripped != longerRaw &&
+		strings.Contains(normalizeTitleForOverlap(stripped), shorter)
 }
 
 // materialTitleOverlap reports whether two raw titles overlap enough to call
@@ -409,7 +452,7 @@ func planDownloadSkips(cands []downloadCandidate) map[string]downloadSkip {
 		// overlaps materially. Pick the strongest overlap.
 		matches := make([]downloadCandidate, 0, 1)
 		for _, h := range haveByPodDate[dateKey(c)] {
-			if h.episodeHash != c.episodeHash && materialTitleOverlap(c.title, h.title) {
+			if h.episodeHash != c.episodeHash && materialTitleOverlap(c.title, h.title) && !sequelMarkerMismatch(c.title, h.title) {
 				matches = append(matches, h)
 			}
 		}
@@ -455,7 +498,7 @@ func planDownloadSkips(cands []downloadCandidate) map[string]downloadSkip {
 				if delta < 0 {
 					delta = -delta
 				}
-				if delta > nearDateSkipWindowDays || !strictTitleEquivalent(c.title, sib.title) {
+				if delta > nearDateSkipWindowDays || !reissueTitleEquivalent(c.title, sib.title) {
 					continue
 				}
 				if nearSib == nil || delta < nearDelta ||

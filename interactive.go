@@ -1,17 +1,13 @@
 package main
 
 import (
-	"bufio"
 	"crypto/md5"
-	"database/sql"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -970,7 +966,7 @@ func loadPodcastTitlesFromDatabase() ([]string, error) {
 		return nil, err
 	}
 
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	if err != nil {
 		return nil, err
 	}
@@ -1009,7 +1005,7 @@ func loadPodcastTitlesFromDatabase() ([]string, error) {
 }
 
 func loadEpisodeItemsFromDatabase(podcastTitle string) ([]episodeItem, error) {
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	if err != nil {
 		return nil, err
 	}
@@ -1180,40 +1176,8 @@ func downloadEpisodeCmd(folder, podTitle string, item episodeItem, index int, ou
 			return downloadResultMsg{index: index, filename: filename, err: err}
 		}
 
-		cmd := exec.Command(
-			"wget",
-			"--no-clobber",
-			"--continue",
-			"--no-check-certificate",
-			"--progress=dot:giga",
-			item.url,
-			"-O",
-			filename,
-		)
-
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return downloadResultMsg{index: index, filename: filename, err: err}
-		}
-		stderr, err := cmd.StderrPipe()
-		if err != nil {
-			return downloadResultMsg{index: index, filename: filename, err: err}
-		}
-
-		if err := cmd.Start(); err != nil {
-			return downloadResultMsg{index: index, filename: filename, err: err}
-		}
-
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go scanOutputLines(stdout, outputCh, &wg)
-		go scanOutputLines(stderr, outputCh, &wg)
-
-		err = cmd.Wait()
-		wg.Wait()
-		if err == nil {
-			err = os.Chmod(filename, 0666)
-		}
+		hash, _ := hashFromDownloadFilename(item.filename)
+		_, err := downloadEpisodeWithOutput(item.url, filename, hash, outputCh)
 		if err == nil {
 			err = tagSinglePod(filename, item.title, podTitle, pythonPath, eyeD3Dir)
 		}
@@ -1233,25 +1197,6 @@ func listenForDownloadOutput(ch <-chan string) tea.Cmd {
 			return downloadOutputMsg{done: true}
 		}
 		return downloadOutputMsg{line: line}
-	}
-}
-
-func scanOutputLines(r io.Reader, ch chan<- string, wg *sync.WaitGroup) {
-	defer wg.Done()
-	scanner := bufio.NewScanner(r)
-	for scanner.Scan() {
-		line := scanner.Text()
-		select {
-		case ch <- line:
-		default:
-			// Drop output to avoid blocking the download if buffer fills.
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		select {
-		case ch <- fmt.Sprintf("output error: %v", err):
-		default:
-		}
 	}
 }
 

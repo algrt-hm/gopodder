@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/bogem/id3v2/v2"
 	mapset "github.com/deckarep/golang-set"
 	"golang.org/x/text/encoding/charmap"
 )
@@ -1015,5 +1016,119 @@ func TestAnnotateConfLines(t *testing.T) {
 	again := annotateConfLines(got, titles)
 	if strings.Join(again, "\n") != strings.Join(got, "\n") {
 		t.Fatalf("not idempotent: got %#v", again)
+	}
+}
+
+func TestTitleTransformationNonLatinAndDigits(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"日本が米国債について教えてくれること", "Untitled"},
+		{"2026", "Untitled"},
+		{"123-456", "Untitled"},
+		{"", "Untitled"},
+		{"!!!", "Untitled"},
+		{"ASIA LEADS THE US", "Asia_Leads_The_Us"},
+		{"Episode 42", "Episode"},
+	}
+	for _, tc := range cases {
+		if got := titleTransformation(tc.in); got != tc.want {
+			t.Errorf("titleTransformation(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestSeeWhatPodsWeAlreadyHaveNonLatinNoPanic(t *testing.T) {
+	tmpDir := useTempWorkingDir(t)
+	createTablesIfNotExist()
+
+	db, err := openDB(dbFileName)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	for _, epTitle := range []string{"日本が米国債について教えてくれること", "2026"} {
+		h := md5Hex("Capital Flows" + epTitle)
+		u := "https://example.com/" + h + ".mp3"
+		_, err := db.Exec(`
+			INSERT INTO episodes (
+				podcast_title, title, published, first_seen, last_seen,
+				podcastname_episodename_hash, file_url_hash, file
+			) VALUES ('Capital Flows', ?, '2026-08-26T00:00:00Z', ?, ?, ?, ?, ?);`,
+			epTitle, ts, ts, h, md5Hex(u), u)
+		if err != nil {
+			t.Fatalf("insert %s: %v", epTitle, err)
+		}
+	}
+
+	got := seeWhatPodsWeAlreadyHave(dbFileName, []string{tmpDir})
+	if got.Cardinality() != 2 {
+		t.Fatalf("expected 2 pending episodes, got %d", got.Cardinality())
+	}
+}
+
+func TestNormalizeAlbumTag(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"Capital Flows and Asset Markets (private feed for mike@example.com)", "Capital Flows and Asset Markets"},
+		{"Angela Nagle's Newsletter (private feed for user@example.com)", "Angela Nagle's Newsletter"},
+		{"Hidden Forces Premium (🔓 for Michael Wharton)", "Hidden Forces Premium"},
+		{"Some Show (PRIVATE FEED FOR someone)", "Some Show"},
+		{"Capital Flows and Asset Markets", "Capital Flows and Asset Markets"},
+		{"Bungacast (Patreon feed)", "Bungacast (Patreon feed)"},
+		{"Complex Systems with Patrick McKenzie (patio11)", "Complex Systems with Patrick McKenzie (patio11)"},
+		{"Machine Learning Street Talk (MLST)", "Machine Learning Street Talk (MLST)"},
+	}
+	for _, tc := range cases {
+		if got := normalizeAlbumTag(tc.in); got != tc.want {
+			t.Errorf("normalizeAlbumTag(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestTagSinglePodNormalizesPrivateFeedAlbum(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name      string
+		albumIn   string
+		albumWant string
+	}{
+		{
+			name:      "substack private feed",
+			albumIn:   "Capital Flows and Asset Markets (private feed for mike@example.com)",
+			albumWant: "Capital Flows and Asset Markets",
+		},
+		{
+			name:      "unlock emoji private feed",
+			albumIn:   "Hidden Forces Premium (🔓 for Michael Wharton)",
+			albumWant: "Hidden Forces Premium",
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, fmt.Sprintf("ep-%d.mp3", i))
+			if err := os.WriteFile(p, fakeMP3Payload(8192), 0666); err != nil {
+				t.Fatal(err)
+			}
+			if err := tagSinglePod(p, "Test Episode Title", tc.albumIn, "", ""); err != nil {
+				t.Fatalf("tagSinglePod: %v", err)
+			}
+			tag, err := id3v2.Open(p, id3v2.Options{Parse: true})
+			if err != nil {
+				t.Fatalf("id3v2.Open: %v", err)
+			}
+			defer tag.Close()
+			if tag.Album() != tc.albumWant {
+				t.Fatalf("tag.Album() = %q, want %q", tag.Album(), tc.albumWant)
+			}
+			if tag.Title() != "Test Episode Title" {
+				t.Fatalf("tag.Title() = %q, want %q", tag.Title(), "Test Episode Title")
+			}
+		})
 	}
 }

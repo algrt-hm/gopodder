@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	strip "github.com/grokify/html-strip-tags-go" // Lift of stripTags from html/template package
@@ -53,6 +54,42 @@ func nullWrap(s string) sql.NullString {
 	}
 }
 
+// parsePositiveInt64 parses a decimal integer string and returns it only when
+// strictly positive; missing, invalid, or non-positive values return 0.
+func parsePositiveInt64(s string) int64 {
+	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func nullPositiveInt64(n int64) sql.NullInt64 {
+	if n <= 0 {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: n, Valid: true}
+}
+
+// dbBusyTimeoutMs is how long a connection waits on a locked database before
+// giving up with "database is locked". The go-sqlite3 driver already defaults
+// to 5000, and that was not enough: the 2026-12-12 16:00 run panicked at
+// startup while another gopodder process was part-way through a tagging pass
+// (see tagThosePods, which no longer holds a cursor open while it tags). A
+// batch job loses nothing by waiting longer, so wait up to a minute.
+const dbBusyTimeoutMs = 60000
+
+// openDB opens a SQLite database with the dbBusyTimeoutMs busy timeout so
+// lock contention (e.g. a cron run overlapping an interactive session, a
+// backup or an ad-hoc sqlite3 shell) waits instead of failing.
+func openDB(path string) (*sql.DB, error) {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return sql.Open(sqlite3, fmt.Sprintf("%s%s_busy_timeout=%d", path, sep, dbBusyTimeoutMs))
+}
+
 // createTablesIfNotExist creates our SQLite db and tables if they do not exist
 func createTablesIfNotExist() {
 	/*
@@ -91,7 +128,8 @@ func createTablesIfNotExist() {
 		last_seen TEXT,
 		podcast_title TEXT, -- we will join on this
 		podcastname_episodename_hash TEXT PRIMARY KEY,
-		file_url_hash TEXT
+		file_url_hash TEXT,
+		enclosure_length INTEGER
 	);
 	`
 
@@ -185,71 +223,45 @@ func createTablesIfNotExist() {
 	);
 	`
 
-	db, err := sql.Open(sqlite3, dbFileName)
+	// Tracks definite per-episode download failures (4xx, tiny body, text/*)
+	// keyed on episode hash and the md5 of the failing enclosure URL. After
+	// downloadMaxFailures attempts on the same URL, planDownloads skips the
+	// episode until a feed parse refreshes episodes.file to a different URL.
+	createDownloadFailures := `
+	CREATE TABLE IF NOT EXISTS download_failures (
+		podcastname_episodename_hash TEXT PRIMARY KEY,
+		file_url_hash TEXT,
+		attempts INTEGER NOT NULL,
+		last_error TEXT,
+		first_failed TEXT NOT NULL,
+		last_failed TEXT NOT NULL
+	);
+	`
+
+	db, err := openDB(dbFileName)
 	checkErr(err)
 
 	if err == nil {
 		defer db.Close()
 
-		statement, err := db.Prepare(createPodcasts)
-		checkErr(err)
-		_, err = statement.Exec()
-		checkErr(err)
-
-		statement, err = db.Prepare(createEpisodes)
-		checkErr(err)
-		_, err = statement.Exec()
-		checkErr(err)
-
-		statement, err = db.Prepare(createInteractiveEpisodes)
-		checkErr(err)
-		_, err = statement.Exec()
-		checkErr(err)
-
-		statement, err = db.Prepare(createInteractiveEpisodesPodcastIdx)
-		checkErr(err)
-		_, err = statement.Exec()
-		checkErr(err)
-
-		statement, err = db.Prepare(createEpisodesFileUrlHashIdx)
-		checkErr(err)
-		_, err = statement.Exec()
-		checkErr(err)
-
-		statement, err = db.Prepare(createEpisodesTitleIdx)
-		checkErr(err)
-		_, err = statement.Exec()
-		checkErr(err)
-
-		statement, err = db.Prepare(createInteractiveEpisodesFileUrlHashIdx)
-		checkErr(err)
-		_, err = statement.Exec()
-		checkErr(err)
-
-		statement, err = db.Prepare(createEpisodesPodcastGuidIdx)
-		checkErr(err)
-		_, err = statement.Exec()
-		checkErr(err)
-
-		statement, err = db.Prepare(createDownloaded)
-		checkErr(err)
-		_, err = statement.Exec()
-		checkErr(err)
-
-		statement, err = db.Prepare(createArchivedEpisodes)
-		checkErr(err)
-		_, err = statement.Exec()
-		checkErr(err)
-
-		statement, err = db.Prepare(createArchivedEpisodesPathIdx)
-		checkErr(err)
-		_, err = statement.Exec()
-		checkErr(err)
-
-		statement, err = db.Prepare(createSkippedEpisodes)
-		checkErr(err)
-		_, err = statement.Exec()
-		checkErr(err)
+		for _, ddl := range []string{
+			createPodcasts,
+			createEpisodes,
+			createInteractiveEpisodes,
+			createInteractiveEpisodesPodcastIdx,
+			createEpisodesFileUrlHashIdx,
+			createEpisodesTitleIdx,
+			createInteractiveEpisodesFileUrlHashIdx,
+			createEpisodesPodcastGuidIdx,
+			createDownloaded,
+			createArchivedEpisodes,
+			createArchivedEpisodesPathIdx,
+			createSkippedEpisodes,
+			createDownloadFailures,
+		} {
+			_, err = db.Exec(ddl)
+			checkErr(err)
+		}
 
 		// Clean up historical rows with NULL or empty podcast_title
 		_, err = db.Exec(`DELETE FROM episodes WHERE podcast_title IS NULL OR TRIM(podcast_title) = '';`)
@@ -262,6 +274,14 @@ func createTablesIfNotExist() {
 		checkErr(db.QueryRow(`SELECT count(*) FROM pragma_table_info('podcasts') WHERE name = 'url';`).Scan(&hasURLCol))
 		if hasURLCol == 0 {
 			_, err = db.Exec(`ALTER TABLE podcasts ADD COLUMN url TEXT;`)
+			checkErr(err)
+		}
+
+		// Migration: dbs created before 2026-12-19 lack episodes.enclosure_length
+		var hasEncLenCol int
+		checkErr(db.QueryRow(`SELECT count(*) FROM pragma_table_info('episodes') WHERE name = 'enclosure_length';`).Scan(&hasEncLenCol))
+		if hasEncLenCol == 0 {
+			_, err = db.Exec(`ALTER TABLE episodes ADD COLUMN enclosure_length INTEGER;`)
 			checkErr(err)
 		}
 	}
@@ -375,7 +395,7 @@ func renamePodcastInPlace(tx *sql.Tx, oldTitle string, pod map[string]string) {
 // podcastTitlesByURL returns feed URL → podcast title for every podcasts row
 // with a url recorded (backfilled on each parse run since 2026-07-30)
 func podcastTitlesByURL() map[string]string {
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	checkErr(err)
 	defer db.Close()
 
@@ -514,13 +534,17 @@ func podEpisodesIntoDatabase(db *sql.DB, pod map[string]string, episodes []M) {
 	// If no then add it to the db — unless the feed's episode guids say this
 	// is an existing podcast under a new name, in which case rename in place
 	// (episode hashes, and hence the tie to files on disk, stay stable).
+	renameAlertMsg := ""
 	if count == 0 {
 		// Check the title isn't nonsense
 		checkStr(pod[title], title)
 
 		if oldTitle, matched, total := detectPodcastRename(tx, pod[title], episodes); oldTitle != "" {
-			log.Printf("%q is not in the db but %d/%d feed guids belong to %q — treating as a podcast rename, updating in place",
-				pod[title], matched, total, oldTitle)
+			// The feed URL is deliberately left out: private feed URLs carry
+			// the subscriber's access token, and alerts.log exists to be
+			// forwarded or read elsewhere. The two titles identify the feed.
+			renameAlertMsg = fmt.Sprintf("podcast renamed in place: %q -> %q (%d/%d feed guids matched)",
+				oldTitle, pod[title], matched, total)
 			renamePodcastInPlace(tx, oldTitle, pod)
 			count = 1
 		}
@@ -570,14 +594,21 @@ func podEpisodesIntoDatabase(db *sql.DB, pod map[string]string, episodes []M) {
 	checkErr(err)
 	defer epCountStmt.Close()
 
-	// Refresh last_seen by primary key. Matching on title alone (as this used
-	// to) refreshed every same-titled row across ALL podcasts — retitled
-	// podcasts' leftover rows (e.g. "Aufhebunga Bunga (Patreon)" after the
-	// feed became "Bungacast") were kept looking feed-fresh forever, which
-	// broke any logic using last_seen to tell live rows from stale ones.
+	// Refresh last_seen and mutable enclosure metadata by primary key.
+	// file_url_hash and guid stay immutable: file_url_hash identifies legacy-
+	// named files on disk, and guid is the identity rule 1 relies on.
+	// Matching on title alone (as this used to) refreshed every same-titled
+	// row across ALL podcasts — retitled podcasts' leftover rows (e.g.
+	// "Aufhebunga Bunga (Patreon)" after the feed became "Bungacast") were
+	// kept looking feed-fresh forever, which broke any logic using last_seen
+	// to tell live rows from stale ones.
 	epUpdateStmt, err := tx.Prepare(`
 		UPDATE episodes
-		SET last_seen = ?
+		SET last_seen = ?,
+		    file    = COALESCE(NULLIF(?, ''), file),
+		    format  = COALESCE(NULLIF(?, ''), format),
+		    updated = COALESCE(NULLIF(?, ''), updated),
+		    enclosure_length = CASE WHEN ? > 0 THEN ? ELSE enclosure_length END
 		WHERE podcastname_episodename_hash = ?
 		;`)
 	checkErr(err)
@@ -615,13 +646,15 @@ func podEpisodesIntoDatabase(db *sql.DB, pod map[string]string, episodes []M) {
 			file, format, guid,
 			link, published, title,
 			updated, first_seen, last_seen,
-			podcast_title, podcastname_episodename_hash, file_url_hash
+			podcast_title, podcastname_episodename_hash, file_url_hash,
+			enclosure_length
 		) VALUES (
 			?, ?, ?,
 			?, ?, ?,
 			?, ?, ?,
 			?, ?, ?,
-			?, ?, ?
+			?, ?, ?,
+			?
 		);`)
 	checkErr(err)
 	defer epInsertStmt.Close()
@@ -696,12 +729,22 @@ func podEpisodesIntoDatabase(db *sql.DB, pod map[string]string, episodes []M) {
 			}
 		}
 
+		encLen := parsePositiveInt64(ep[enclosureLength])
+
 		if count == 1 {
 			if verbose {
 				log.Println(ep[title], "is already in the db")
 			}
 
-			res, err := epUpdateStmt.Exec(ts, podcastNameEpisodenameHash)
+			res, err := epUpdateStmt.Exec(
+				ts,
+				strings.TrimSpace(ep[file]),
+				strings.TrimSpace(ep[format]),
+				strings.TrimSpace(ep[updated]),
+				encLen,
+				encLen,
+				podcastNameEpisodenameHash,
+			)
 			checkErr(err)
 
 			affected, err := res.RowsAffected()
@@ -737,6 +780,7 @@ func podEpisodesIntoDatabase(db *sql.DB, pod map[string]string, episodes []M) {
 				nullWrap(pod[title]),
 				podcastNameEpisodenameHash,
 				fileUrlHash,
+				nullPositiveInt64(encLen),
 			)
 			checkErr(err)
 
@@ -757,6 +801,9 @@ func podEpisodesIntoDatabase(db *sql.DB, pod map[string]string, episodes []M) {
 
 	checkErr(tx.Commit())
 	committed = true
+	if renameAlertMsg != "" {
+		appendAlert(renameAlertMsg)
+	}
 }
 
 // interactiveEpisodeUpsertSQL upserts a row into interactive_episodes. It is
@@ -833,7 +880,7 @@ func storeParsedFeedInInteractiveTable(pod map[string]string, episodes []M) erro
 		return fmt.Errorf("podcast title is empty")
 	}
 
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	if err != nil {
 		return err
 	}
@@ -879,7 +926,7 @@ func recordInteractiveDownload(downloadPath string) error {
 		return err
 	}
 
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	if err != nil {
 		return err
 	}
@@ -930,12 +977,48 @@ func updateDatabaseForDownloads() {
 	files := sensibleFilesInDir(cwd).ToSlice()
 
 	// Open db
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	checkErr(err)
+	defer db.Close()
 
-	if err == nil {
-		defer db.Close()
+	tx, err := db.Begin()
+	checkErr(err)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	// Load existing filenames once so the loop only needs two prepared
+	// statements (UPDATE and INSERT) inside a single transaction.
+	existing := make(map[string]bool)
+	rows, err := tx.Query(`SELECT filename FROM downloads;`)
+	checkErr(err)
+	for rows.Next() {
+		var fn string
+		checkErr(rows.Scan(&fn))
+		existing[fn] = true
 	}
+	checkErr(rows.Err())
+	checkErr(rows.Close())
+
+	updateStmt, err := tx.Prepare(`
+		UPDATE downloads
+		SET hash = ?, last_seen = ?
+		WHERE filename = ?
+		;`)
+	checkErr(err)
+	defer updateStmt.Close()
+
+	insertStmt, err := tx.Prepare(`
+		INSERT INTO downloads
+		(filename, hash, first_seen, last_seen)
+		VALUES
+		(?, ?, ?, ?)
+		;`)
+	checkErr(err)
+	defer insertStmt.Close()
 
 	// Update or insert as appropriate
 	for _, file := range files {
@@ -946,35 +1029,8 @@ func updateDatabaseForDownloads() {
 			continue
 		}
 
-		// See if it's in already
-		rows, err := db.Query(`
-			SELECT count(*) AS COUNT
-			FROM downloads
-			WHERE filename = ?
-			;`, file)
-		checkErr(err)
-
-		// If it is, update last_seen
-		var count int
-		for rows.Next() {
-			err = rows.Scan(&count)
-			checkErr(err)
-		}
-
-		if count > 1 {
-			log.Panicln(file, "is in the db more than once, this should not happen")
-		}
-
-		// If yes then update the last seen timestamp
-		if count == 1 {
-			stmt, err := db.Prepare(`
-				UPDATE downloads 
-				SET hash = ?, last_seen = ?
-				WHERE filename = ?
-				;`)
-			checkErr(err)
-
-			res, err := stmt.Exec(hash, ts, file)
+		if existing[fileStr] {
+			res, err := updateStmt.Exec(hash, ts, fileStr)
 			checkErr(err)
 
 			affected, err := res.RowsAffected()
@@ -983,32 +1039,24 @@ func updateDatabaseForDownloads() {
 			if verbose {
 				log.Println(affected, "rows updated (last_seen)")
 			}
-		}
+		} else {
+			log.Println(fileStr, "is not in the db and seems to be a fresh download, adding")
 
-		//   If no then add it to the db
-		if count == 0 {
-			log.Println(file, "is not in the db and seems to be a fresh download, adding")
-
-			stmt, err := db.Prepare(`
-				INSERT INTO downloads
-				(filename, hash, first_seen, last_seen)
-				VALUES
-				(?, ?, ?, ?)
-				;`)
-			checkErr(err)
-
-			// We wrap these because we don't want empty strings in the db ideally
-			res, err := stmt.Exec(file, hash, ts, ts)
+			res, err := insertStmt.Exec(fileStr, hash, ts, ts)
 			checkErr(err)
 
 			idx, err := res.LastInsertId()
 			checkErr(err)
 
 			if verbose {
-				log.Println("insert id for podcast download", file, "is", idx)
+				log.Println("insert id for podcast download", fileStr, "is", idx)
 			}
+			existing[fileStr] = true
 		}
 	}
+
+	checkErr(tx.Commit())
+	committed = true
 
 	// Could check to see if anything has unexpectedly disappeared but this seems pointless hence not done
 }
@@ -1032,7 +1080,7 @@ func recordSkippedEpisodes(records []skippedEpisodeRecord) error {
 	if len(records) == 0 {
 		return nil
 	}
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	if err != nil {
 		return err
 	}
@@ -1067,4 +1115,95 @@ func recordSkippedEpisodes(records []skippedEpisodeRecord) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// downloadFailure is one row of the download_failures table.
+type downloadFailure struct {
+	episodeHash string
+	fileURLHash string
+	attempts    int
+	lastError   string
+	firstFailed string
+	lastFailed  string
+}
+
+// fetchDownloadFailures returns all rows from download_failures keyed by
+// episode hash. Returns an empty map if the table does not exist yet.
+func fetchDownloadFailures(dbFile string) map[string]downloadFailure {
+	out := make(map[string]downloadFailure)
+	db, err := openDB(dbFile)
+	checkErr(err)
+	if err == nil {
+		defer db.Close()
+	}
+
+	rows, err := db.Query(`
+		SELECT podcastname_episodename_hash, IFNULL(file_url_hash, ''),
+		       attempts, IFNULL(last_error, ''), first_failed, last_failed
+		FROM download_failures;`)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			return out
+		}
+		checkErr(err)
+		return out
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var f downloadFailure
+		checkErr(rows.Scan(&f.episodeHash, &f.fileURLHash, &f.attempts, &f.lastError, &f.firstFailed, &f.lastFailed))
+		out[f.episodeHash] = f
+	}
+	checkErr(rows.Err())
+	return out
+}
+
+// recordDownloadFailure increments the definite failure counter for episodeHash
+// on urlHash, resetting to 1 if the URL has changed since the previous failure.
+func recordDownloadFailure(db *sql.DB, episodeHash, urlHash, lastErr string) error {
+	_, err := db.Exec(`
+		INSERT INTO download_failures
+			(podcastname_episodename_hash, file_url_hash, attempts, last_error, first_failed, last_failed)
+		VALUES (?, ?, 1, ?, ?, ?)
+		ON CONFLICT(podcastname_episodename_hash) DO UPDATE SET
+			attempts = CASE WHEN download_failures.file_url_hash = excluded.file_url_hash
+			                THEN download_failures.attempts + 1
+			                ELSE 1 END,
+			first_failed = CASE WHEN download_failures.file_url_hash = excluded.file_url_hash
+			                    THEN download_failures.first_failed
+			                    ELSE excluded.first_failed END,
+			file_url_hash = excluded.file_url_hash,
+			last_error = excluded.last_error,
+			last_failed = excluded.last_failed
+		;`,
+		episodeHash, urlHash, lastErr, ts, ts,
+	)
+	return err
+}
+
+// recordDownloadFailureAtThreshold writes a download_failures row at
+// downloadMaxFailures within an existing transaction (used when retiring dead
+// stubs so planDownloads immediately stops retrying the dead URL).
+func recordDownloadFailureAtThreshold(tx *sql.Tx, episodeHash, urlHash, lastErr string) error {
+	_, err := tx.Exec(`
+		INSERT INTO download_failures
+			(podcastname_episodename_hash, file_url_hash, attempts, last_error, first_failed, last_failed)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(podcastname_episodename_hash) DO UPDATE SET
+			file_url_hash = excluded.file_url_hash,
+			attempts = excluded.attempts,
+			last_error = excluded.last_error,
+			last_failed = excluded.last_failed
+		;`,
+		episodeHash, urlHash, downloadMaxFailures, lastErr, ts, ts,
+	)
+	return err
+}
+
+// clearDownloadFailure removes any recorded download failure once an episode
+// succeeds.
+func clearDownloadFailure(db *sql.DB, episodeHash string) error {
+	_, err := db.Exec(`DELETE FROM download_failures WHERE podcastname_episodename_hash = ?;`, episodeHash)
+	return err
 }

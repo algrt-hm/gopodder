@@ -75,3 +75,38 @@ func TestParseLogic(t *testing.T) {
 		// UPTO
 	}
 }
+
+func TestParseLogicCapturesEnclosureLength(t *testing.T) {
+	feed := &gofeed.Feed{
+		Title: "Test Pod",
+		Items: []*gofeed.Item{
+			{
+				Title: "With Length",
+				GUID:  "g1",
+				Enclosures: []*gofeed.Enclosure{{
+					URL:    "https://example.com/a.mp3",
+					Type:   "audio/mpeg",
+					Length: " 1234567 ",
+				}},
+			},
+			{
+				Title:      "No Enclosure",
+				GUID:       "g2",
+				Enclosures: nil,
+			},
+		},
+	}
+	_, items, err := parseLogic(feed)
+	if err != nil {
+		t.Fatalf("parseLogic: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("got %d items, want 2", len(items))
+	}
+	if got := items[0][enclosureLength]; got != "1234567" {
+		t.Fatalf("item[0] enclosureLength = %v, want %q", got, "1234567")
+	}
+	if _, exists := items[1][enclosureLength]; exists {
+		t.Fatalf("item[1] should not have enclosureLength when no enclosure present, got %v", items[1][enclosureLength])
+	}
+}

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -51,7 +50,7 @@ func registerArchiveDir(dir string) (int, error) {
 		return 0, fmt.Errorf("read %s: %w", absDir, err)
 	}
 
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	if err != nil {
 		return 0, err
 	}
@@ -99,7 +98,7 @@ func unregisterArchiveDir(dir string) (int, error) {
 		return 0, fmt.Errorf("read %s: %w", absDir, err)
 	}
 
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	if err != nil {
 		return 0, err
 	}
@@ -134,7 +133,7 @@ func unregisterArchiveDir(dir string) (int, error) {
 // no longer resolves on disk. Useful when files have been moved or deleted
 // out from under the registry.
 func reconcileArchiveRegistry() (int, error) {
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	if err != nil {
 		return 0, err
 	}
@@ -192,7 +191,7 @@ func reconcileArchiveRegistry() (int, error) {
 // in archived_episodes. Returns an empty set if the table doesn't exist yet.
 func fetchArchivedHashes() mapset.Set {
 	out := mapset.NewSet()
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	checkErr(err)
 	if err == nil {
 		defer db.Close()
@@ -222,7 +221,7 @@ func fetchArchivedHashes() mapset.Set {
 // have" even when the archive volume is unmounted.
 func fetchArchivedBasenames() []string {
 	out := make([]string, 0)
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	checkErr(err)
 	if err == nil {
 		defer db.Close()

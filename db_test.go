@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -460,5 +461,346 @@ func TestPodcastsURLColumnMigration(t *testing.T) {
 	}
 	if gotURL.Valid {
 		t.Fatalf("expected NULL url on migrated row, got %q", gotURL.String)
+	}
+}
+
+func TestEpisodeRefreshUpdatesFileAndLengthKeepsIdentity(t *testing.T) {
+	useTempWorkingDir(t)
+	createTablesIfNotExist()
+
+	db, err := sql.Open(sqlite3, dbFileName)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	pod := map[string]string{
+		"title": "Capital Flows", "author": "a", "category": "c",
+		"description": "d", "language": "l", "link": "https://example.com",
+	}
+	origURL := "https://example.com/preview.mp3?token=old"
+	origURLHash := fmt.Sprintf("%x", md5.Sum([]byte(origURL)))
+	epHash := fmt.Sprintf("%x", md5.Sum([]byte("Capital Flows"+"Macro Update")))
+
+	podEpisodesIntoDatabase(db, pod, []M{{
+		"title":         "Macro Update",
+		"guid":          "substack:post:100",
+		"published":     "2026-10-01T10:00:00Z",
+		"updated":       "2026-10-01T10:00:00Z",
+		"file":          origURL,
+		"format":        "audio/mpeg",
+		enclosureLength: "123456",
+	}})
+
+	// Second parse: URL, format, updated, and length change; guid changes too
+	// (to verify guid is preserved on update).
+	newURL := "https://example.com/full.mp3?token=new"
+	podEpisodesIntoDatabase(db, pod, []M{{
+		"title":         "Macro Update",
+		"guid":          "substack:post:other",
+		"published":     "2026-10-01T10:00:00Z",
+		"updated":       "2026-12-19T12:00:00Z",
+		"file":          newURL,
+		"format":        "audio/mp4",
+		enclosureLength: "9876543",
+	}})
+
+	var gotFile, gotFormat, gotUpdated, gotURLHash, gotGuid string
+	var gotLen sql.NullInt64
+	if err := db.QueryRow(`
+		SELECT file, format, updated, file_url_hash, guid, enclosure_length
+		FROM episodes WHERE podcastname_episodename_hash = ?;`, epHash).
+		Scan(&gotFile, &gotFormat, &gotUpdated, &gotURLHash, &gotGuid, &gotLen); err != nil {
+		t.Fatalf("query episode: %v", err)
+	}
+	if gotFile != newURL {
+		t.Fatalf("file = %q, want %q", gotFile, newURL)
+	}
+	if gotFormat != "audio/mp4" {
+		t.Fatalf("format = %q, want audio/mp4", gotFormat)
+	}
+	if gotUpdated != "2026-12-19T12:00:00Z" {
+		t.Fatalf("updated = %q, want 2026-12-19T12:00:00Z", gotUpdated)
+	}
+	if !gotLen.Valid || gotLen.Int64 != 9876543 {
+		t.Fatalf("enclosure_length = %+v, want 9876543", gotLen)
+	}
+	if gotURLHash != origURLHash {
+		t.Fatalf("file_url_hash changed from %q to %q; must remain immutable", origURLHash, gotURLHash)
+	}
+	if gotGuid != "substack:post:100" {
+		t.Fatalf("guid changed to %q; must remain immutable", gotGuid)
+	}
+
+	// Third parse: empty enclosure / zero or negative length must not clobber.
+	podEpisodesIntoDatabase(db, pod, []M{{
+		"title":         "Macro Update",
+		"guid":          "substack:post:100",
+		"published":     "2026-10-01T10:00:00Z",
+		"updated":       "",
+		"file":          "",
+		"format":        "",
+		enclosureLength: "0",
+	}})
+	if err := db.QueryRow(`
+		SELECT file, format, updated, file_url_hash, enclosure_length
+		FROM episodes WHERE podcastname_episodename_hash = ?;`, epHash).
+		Scan(&gotFile, &gotFormat, &gotUpdated, &gotURLHash, &gotLen); err != nil {
+		t.Fatalf("query episode after empty parse: %v", err)
+	}
+	if gotFile != newURL || gotFormat != "audio/mp4" || gotUpdated != "2026-12-19T12:00:00Z" ||
+		!gotLen.Valid || gotLen.Int64 != 9876543 || gotURLHash != origURLHash {
+		t.Fatalf("empty enclosure clobbered fields: file=%q format=%q updated=%q urlHash=%q len=%+v",
+			gotFile, gotFormat, gotUpdated, gotURLHash, gotLen)
+	}
+}
+
+func TestEpisodeEnclosureLengthPositiveOnly(t *testing.T) {
+	useTempWorkingDir(t)
+	createTablesIfNotExist()
+
+	db, err := sql.Open(sqlite3, dbFileName)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	pod := map[string]string{
+		"title": "Length Show", "author": "a", "category": "c",
+		"description": "d", "language": "l", "link": "https://example.com",
+	}
+	podEpisodesIntoDatabase(db, pod, []M{
+		{"title": "Ep Zero", "guid": "g0", "published": "2026-01-01T00:00:00Z", "file": "https://x/0.mp3", enclosureLength: "0"},
+		{"title": "Ep Neg", "guid": "g1", "published": "2026-01-02T00:00:00Z", "file": "https://x/1.mp3", enclosureLength: "-500"},
+		{"title": "Ep Bad", "guid": "g2", "published": "2026-01-03T00:00:00Z", "file": "https://x/2.mp3", enclosureLength: "abc"},
+		{"title": "Ep Empty", "guid": "g3", "published": "2026-01-04T00:00:00Z", "file": "https://x/3.mp3"},
+		{"title": "Ep Pos", "guid": "g4", "published": "2026-01-05T00:00:00Z", "file": "https://x/4.mp3", enclosureLength: "55555"},
+	})
+
+	for _, epTitle := range []string{"Ep Zero", "Ep Neg", "Ep Bad", "Ep Empty"} {
+		h := fmt.Sprintf("%x", md5.Sum([]byte("Length Show"+epTitle)))
+		var got sql.NullInt64
+		if err := db.QueryRow(`SELECT enclosure_length FROM episodes WHERE podcastname_episodename_hash = ?;`, h).Scan(&got); err != nil {
+			t.Fatalf("query %s: %v", epTitle, err)
+		}
+		if got.Valid {
+			t.Errorf("%s: got enclosure_length=%d, want NULL", epTitle, got.Int64)
+		}
+	}
+
+	hPos := fmt.Sprintf("%x", md5.Sum([]byte("Length Show"+"Ep Pos")))
+	var gotPos sql.NullInt64
+	if err := db.QueryRow(`SELECT enclosure_length FROM episodes WHERE podcastname_episodename_hash = ?;`, hPos).Scan(&gotPos); err != nil {
+		t.Fatalf("query Ep Pos: %v", err)
+	}
+	if !gotPos.Valid || gotPos.Int64 != 55555 {
+		t.Fatalf("Ep Pos: got %+v, want 55555", gotPos)
+	}
+}
+
+func TestEpisodeSiblingPathsRefreshFileAndLength(t *testing.T) {
+	useTempWorkingDir(t)
+	createTablesIfNotExist()
+
+	db, err := sql.Open(sqlite3, dbFileName)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	// Guid-sibling path: retitled episode refreshes original row's file & length
+	// while keeping file_url_hash and guid intact.
+	pod := map[string]string{
+		"title": "Show One", "author": "a", "category": "c",
+		"description": "d", "language": "l", "link": "https://example.com",
+	}
+	origURL1 := "https://example.com/v1.mp3"
+	origURLHash1 := fmt.Sprintf("%x", md5.Sum([]byte(origURL1)))
+	origHash1 := fmt.Sprintf("%x", md5.Sum([]byte("Show One"+"Original Title")))
+
+	podEpisodesIntoDatabase(db, pod, []M{{
+		"title": "Original Title", "guid": "guid-1",
+		"published": "2026-06-01T10:00:00Z", "file": origURL1, enclosureLength: "1000",
+	}})
+
+	newURL1 := "https://example.com/v2.mp3"
+	podEpisodesIntoDatabase(db, pod, []M{{
+		"title": "Retitled Marketing Title", "guid": "guid-1",
+		"published": "2026-06-01T10:00:00Z", "file": newURL1, enclosureLength: "2000",
+	}})
+
+	var gotFile, gotURLHash, gotGuid string
+	var gotLen sql.NullInt64
+	if err := db.QueryRow(`SELECT file, file_url_hash, guid, enclosure_length FROM episodes WHERE podcastname_episodename_hash = ?;`, origHash1).
+		Scan(&gotFile, &gotURLHash, &gotGuid, &gotLen); err != nil {
+		t.Fatalf("query guid sibling: %v", err)
+	}
+	if gotFile != newURL1 || gotURLHash != origURLHash1 || gotGuid != "guid-1" || !gotLen.Valid || gotLen.Int64 != 2000 {
+		t.Fatalf("guid sibling got file=%q urlHash=%q guid=%q len=%+v", gotFile, gotURLHash, gotGuid, gotLen)
+	}
+
+	// Title-sibling path: after a podcast rename (so md5(newPod+title) misses),
+	// a repeat with a fresh guid and date matches by title and refreshes file & length.
+	origURL2 := "https://example.com/repeat-v1.mp3"
+	origURLHash2 := fmt.Sprintf("%x", md5.Sum([]byte(origURL2)))
+	origHash2 := fmt.Sprintf("%x", md5.Sum([]byte("Old Show Name"+"Repeated Episode")))
+	_, err = db.Exec(`INSERT INTO podcasts (title, first_seen, last_seen) VALUES ('New Show Name', ?, ?);`, ts, ts)
+	if err != nil {
+		t.Fatalf("insert renamed podcast: %v", err)
+	}
+	_, err = db.Exec(`
+		INSERT INTO episodes (title, guid, published, first_seen, last_seen, podcast_title, podcastname_episodename_hash, file_url_hash, file, enclosure_length)
+		VALUES ('Repeated Episode', 'old-guid', '2023-06-15T16:00:00Z', ?, ?, 'New Show Name', ?, ?, ?, 3000);`,
+		ts, ts, origHash2, origURLHash2, origURL2)
+	if err != nil {
+		t.Fatalf("insert renamed episode: %v", err)
+	}
+
+	pod2 := map[string]string{
+		"title": "New Show Name", "author": "a", "category": "c",
+		"description": "d", "language": "l", "link": "https://example.com",
+	}
+	newURL2 := "https://example.com/repeat-v2.mp3"
+	podEpisodesIntoDatabase(db, pod2, []M{{
+		"title": "Repeated Episode", "guid": "fresh-guid",
+		"published": "2026-06-15T16:00:00Z", "file": newURL2, enclosureLength: "4000",
+	}})
+
+	if err := db.QueryRow(`SELECT file, file_url_hash, guid, enclosure_length FROM episodes WHERE podcastname_episodename_hash = ?;`, origHash2).
+		Scan(&gotFile, &gotURLHash, &gotGuid, &gotLen); err != nil {
+		t.Fatalf("query title sibling: %v", err)
+	}
+	if gotFile != newURL2 || gotURLHash != origURLHash2 || gotGuid != "old-guid" || !gotLen.Valid || gotLen.Int64 != 4000 {
+		t.Fatalf("title sibling got file=%q urlHash=%q guid=%q len=%+v", gotFile, gotURLHash, gotGuid, gotLen)
+	}
+}
+
+func TestEpisodesEnclosureLengthColumnMigration(t *testing.T) {
+	useTempWorkingDir(t)
+
+	db, err := sql.Open(sqlite3, dbFileName)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE episodes (
+			author TEXT, description TEXT, episode INTEGER,
+			file TEXT, format TEXT, guid TEXT,
+			link TEXT, published TEXT, title TEXT,
+			updated TEXT, first_seen TEXT, last_seen TEXT,
+			podcast_title TEXT, podcastname_episodename_hash TEXT PRIMARY KEY,
+			file_url_hash TEXT
+		);`)
+	if err != nil {
+		t.Fatalf("create old-schema episodes: %v", err)
+	}
+	_, err = db.Exec(`INSERT INTO episodes (podcast_title, title, first_seen, last_seen, podcastname_episodename_hash) VALUES ('Old Pod', 'Old Ep', ?, ?, 'h1');`, ts, ts)
+	if err != nil {
+		t.Fatalf("insert old row: %v", err)
+	}
+	db.Close()
+
+	createTablesIfNotExist()
+
+	db, err = sql.Open(sqlite3, dbFileName)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer db.Close()
+
+	var gotLen sql.NullInt64
+	if err := db.QueryRow(`SELECT enclosure_length FROM episodes WHERE podcastname_episodename_hash = 'h1';`).Scan(&gotLen); err != nil {
+		t.Fatalf("enclosure_length column missing after migration: %v", err)
+	}
+	if gotLen.Valid {
+		t.Fatalf("expected NULL enclosure_length on migrated row, got %d", gotLen.Int64)
+	}
+}
+
+func TestPodcastRenameWritesAlertToAlertsLog(t *testing.T) {
+	tmpDir := useTempWorkingDir(t)
+	createTablesIfNotExist()
+
+	db, err := openDB(dbFileName)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	oldPod, episodes := renameTestFeed("Capital Flows and Asset Markets (private feed for mike@example.com)", 5)
+	oldPod[feedURL] = "https://example.com/feed/podcast/1234/s3cr3t-t0ken.rss"
+	podEpisodesIntoDatabase(db, oldPod, episodes)
+
+	// No alert should exist before a rename happens.
+	alertPath := filepath.Join(tmpDir, alertsFileName)
+	if _, err := os.Stat(alertPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no %s before rename, stat err=%v", alertsFileName, err)
+	}
+
+	// Same feed URL now serves downgraded public title.
+	newPod, episodes := renameTestFeed("Capital Flows and Asset Markets", 5)
+	newPod[feedURL] = "https://example.com/feed/podcast/1234/s3cr3t-t0ken.rss"
+	podEpisodesIntoDatabase(db, newPod, episodes)
+
+	data, err := os.ReadFile(alertPath)
+	if err != nil {
+		t.Fatalf("expected %s to be written on rename: %v", alertsFileName, err)
+	}
+	text := string(data)
+	for _, wantSub := range []string{
+		"WARNING:",
+		"Capital Flows and Asset Markets (private feed for mike@example.com)",
+		"Capital Flows and Asset Markets",
+		"5/5 feed guids matched",
+	} {
+		if !strings.Contains(text, wantSub) {
+			t.Errorf("alerts.log missing %q; got:\n%s", wantSub, text)
+		}
+	}
+	// Private feed URLs embed the subscriber's access token; the alert is
+	// meant to be forwarded, so it must not carry the URL.
+	for _, secret := range []string{"s3cr3t-t0ken", "example.com/feed"} {
+		if strings.Contains(text, secret) {
+			t.Errorf("alerts.log leaks the feed URL (%q); got:\n%s", secret, text)
+		}
+	}
+}
+
+func TestUpdateDatabaseForDownloadsBatchInsertsAndUpdates(t *testing.T) {
+	tmpDir := useTempWorkingDir(t)
+	createTablesIfNotExist()
+
+	existingFn := buildEpisodeFilename("Show", "Existing Episode", "2026-01-01")
+	freshFn := buildEpisodeFilename("Show", "Fresh Episode", "2026-01-02")
+	for _, fn := range []string{existingFn, freshFn} {
+		if err := os.WriteFile(filepath.Join(tmpDir, fn), fakeMP3Payload(4096), 0666); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	db, err := openDB(dbFileName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(`INSERT INTO downloads (filename, hash, first_seen, last_seen) VALUES (?, 'stalehash', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');`, existingFn); err != nil {
+		t.Fatal(err)
+	}
+
+	updateDatabaseForDownloads()
+
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM downloads;`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("downloads count = %d (err=%v), want 2", count, err)
+	}
+	wantExistingHash, _, _ := hashFromFilename(existingFn)
+	var gotHash, gotFirst, gotLast string
+	if err := db.QueryRow(`SELECT hash, first_seen, last_seen FROM downloads WHERE filename = ?;`, existingFn).Scan(&gotHash, &gotFirst, &gotLast); err != nil {
+		t.Fatal(err)
+	}
+	if gotHash != wantExistingHash || gotFirst != "2026-01-01T00:00:00Z" || gotLast != ts {
+		t.Fatalf("existing row got hash=%q first=%q last=%q, want hash=%q first=2026-01-01T00:00:00Z last=%q",
+			gotHash, gotFirst, gotLast, wantExistingHash, ts)
 	}
 }

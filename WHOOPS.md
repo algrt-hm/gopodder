@@ -1,5 +1,97 @@
 # Bugs found
 
+## Lapsed private feed served previews; failed downloads left stubs (2026-12-19)
+
+A Substack subscription (Capital Flows and Asset Markets) lapsed in September.
+From 2026-09-16 the private feed URL quietly served the public feed instead:
+the title lost its "(private feed for …)" suffix and paid episodes' enclosures
+became short previews. The title change was applied as an in-place
+podcast rename and logged, but only in `pods.log`, so nobody saw it, and
+the downgraded feed went on being downloaded for three months.
+
+Resubscribing produced a new feed URL, which exposed the next problem:
+`episodes.file` was frozen at the URL first seen, so deleting the previews
+would only have re-downloaded previews. 31 `episodes` rows and 30 `downloads`
+rows had to be purged by hand. Checking the rest of the library turned up
+more:
+
+- **6,432 rows held a stale enclosure URL** (5,384 still in feeds). Signed and
+  tokenised URLs expire, so any retry was using a dead link.
+- **102 "stub" files under 1 KB.** `wget -O file` creates the file before it
+  knows the answer, so a 403/404 left a 0-byte file; `-u` registered it, `-t`
+  wrote an ID3 header onto it, and the resulting tag-only file's hash made
+  the episode look downloaded forever. `--no-clobber` would have refused a
+  retry anyway. 77 of them are dated March 2026.
+- **Two episodes wrongly skipped as re-issues** by rule 3a's containment
+  test: "ASIA LEADS THE US - SOFTBANK SPECIAL" (against "ASIA LEADS THE US",
+  76 runs) and "PPF+ Bonus: An Ageing World: The Problem of Gerontocracy –
+  What's the Cure?" (part two of the main episode, skipped since 2026-10-01).
+- **Feed URLs were pasted unescaped into `download_pods.sh`**, so a URL
+  containing a single quote would have run as shell.
+- **One "database is locked" panic** (2026-12-12 16:00): `tagThosePods` held
+  a read cursor open for the whole tagging pass, locking out a second
+  process for longer than the 5 s busy timeout.
+
+Fixes:
+
+- `db.go`: every parse refreshes an existing row's `file`, `format` and
+  `updated`, and stores the feed's `enclosure_length`. `file_url_hash` and
+  `guid` are deliberately left alone (legacy filenames and rule 1 depend on
+  them).
+- `download.go`: `-d` downloads from Go, one `wget` per episode with no
+  shell, into a hidden `.part-<hash>` file that is renamed only when the
+  body is at least 4 KB and not text. The part name must not contain `mp3`:
+  the directory scanners accept any five-dash name containing it, so
+  `X.mp3.part` would have been registered as a podcast file. A refusal (4xx,
+  including the exit-6 that wget gives for a 401, or an unusable body) is
+  counted in `download_failures`; after three on the same URL the episode
+  stops being queued until the feed serves a new URL. DNS failures, timeouts
+  and 5xx are never counted, so an outage cannot write episodes off.
+  `tagSinglePod` refuses files under 4 KB.
+- `stubs.go`: `--prune-stubs` / `--prune-stubs-delete`. Stubs with another
+  copy are deleted; stubs still in the feed are deleted so the next run
+  re-downloads them; stubs gone from the feed are tried once and, if refused,
+  deleted and recorded as given up. The "another copy" test mirrors the
+  download guard exactly — a first version also accepted a same-guid sibling
+  in another podcast on a matching date alone, which the guard does not, so
+  in the replay two stubs were deleted and queued again on the next run.
+- `skip.go`: for rule 3a, a title containing a much shorter one (ratio under
+  0.70) only counts when the longer title carries an edition "Label: " prefix,
+  and a one-sided `bonus` marker vetoes the title fallback (rules 3 and 3a).
+  A plain 0.70 ratio was rejected: it would have un-skipped "Diet Coke Habit"
+  against "WS More or Less: Diet Coke Habit; 'Contained' Wildfires", one of
+  the duplicates the 2026-07-20 fix exists for.
+- `db.go`/`utils.go`: a podcast rename now also writes a line to
+  `alerts.log` — without the feed URL, which carries the subscriber's token.
+  The ID3 album drops a trailing "(private feed for …)" / "(🔓 for …)".
+- `gopodder.go`/`db.go`: `tagThosePods` reads its work list and closes the
+  cursor before tagging; busy timeout raised to 60 s; `-u` and the tagged_at
+  updates run in one transaction each.
+- `utils.go`: a title with no ASCII letters now transforms to "Untitled"
+  instead of "", and the latent `No tTitle` panic is gone.
+
+Rejected: finding previews by comparing the feed's `<enclosure length>` with
+the size on disk. It worked for Substack, whose lengths are exact, but across
+all 36 feeds it flags 2,647 of 7,256 files — several publishers (FT News
+Briefing, Unhedged, The Story of Money, The Econoclasts) report lengths well
+above what they serve, and five feeds report nothing.
+
+Verified by replaying old and new binaries against a copy of the live db
+(21,131 episodes) and a mock of the podcasts dir with the real names and
+sizes: before a parse the only change in the queue is the PPF+ Bonus
+episode; after a parse 5,711 URLs are refreshed, none left stale, and
+`file_url_hash`, `guid` and titles are unchanged on every row. The ten
+near-date skips ever recorded are a unit test: eight still skip, two download.
+Stub cleanup classifies the 102 stubs 35 / 48 / 19; applied, the next plan
+queues exactly the 48 and nothing else, and the 19 dead URLs (403, 404, 410)
+are recorded as given up. Lock: with a second process writing during a
+250-file tagging pass, 8 of about 10 writes were locked out before the
+cursor change and none of 20 after.
+
+Cleanup, on the gopodder host after deploying and letting one normal run
+refresh the URLs: back up the db, `--prune-stubs`, compare with 35 / 48 / 19,
+then `--prune-stubs-delete`.
+
 ## Cross-edition re-issues re-downloaded (2026-07-20)
 
 The BBC re-served a batch of 2015–2025 More or Less episodes in the feed with

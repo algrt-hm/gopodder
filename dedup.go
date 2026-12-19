@@ -97,7 +97,7 @@ func loadDedupOwners(dbFile string) (map[string]dedupOwner, map[string]string, e
 	byHash := make(map[string]dedupOwner)
 	url2ep := make(map[string]string)
 
-	db, err := sql.Open(sqlite3, dbFile)
+	db, err := openDB(dbFile)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -475,7 +475,7 @@ func executeDedupPlan(actions []dedupAction, scanPaths []string, apply bool, app
 
 	var tx *sql.Tx
 	if apply {
-		db, err := sql.Open(sqlite3, dbFileName)
+		db, err := openDB(dbFileName)
 		if err != nil {
 			return err
 		}
@@ -526,7 +526,11 @@ func executeDedupPlan(actions []dedupAction, scanPaths []string, apply bool, app
 			if a.kind == actStub {
 				label = "failed-download stub"
 			}
-			fmt.Printf("%sdelete %s: %s (%d bytes; keeping %s)\n", would, label, a.file.path, a.file.size, a.keeperPath)
+			detail := "keeping " + a.keeperPath
+			if a.keeperPath == "" && a.reason != "" {
+				detail = a.reason
+			}
+			fmt.Printf("%sdelete %s: %s (%d bytes; %s)\n", would, label, a.file.path, a.file.size, detail)
 			if err := removeFile(a.file); err != nil {
 				return err
 			}
@@ -594,7 +598,9 @@ func executeDedupPlan(actions []dedupAction, scanPaths []string, apply bool, app
 		map[bool]string{true: "Applied: ", false: "Dry run: "}[apply],
 		counts[actDelete], counts[actStub], float64(reclaimed)/1073741824.0,
 		counts[actRename], counts[actSkip], counts[actSameName], counts[actManual])
-	if !apply {
+	// An empty applyFlag means the caller prints its own closing hint
+	// (--prune-stubs, whose plan has more parts than this one).
+	if !apply && applyFlag != "" {
 		fmt.Printf("Re-run with %s to apply.\n", applyFlag)
 	}
 	return nil
@@ -620,7 +626,7 @@ func pruneStaleEpisodes(scanPaths []string, apply bool) error {
 		have[fmt.Sprintf("%v", v)] = true
 	}
 
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	if err != nil {
 		return err
 	}
@@ -703,7 +709,7 @@ const retitleMinMatches = 5
 // loadPodcastLastSeen returns podcasts.title -> last_seen.
 func loadPodcastLastSeen(dbFile string) (map[string]string, error) {
 	out := make(map[string]string)
-	db, err := sql.Open(sqlite3, dbFile)
+	db, err := openDB(dbFile)
 	if err != nil {
 		return nil, err
 	}

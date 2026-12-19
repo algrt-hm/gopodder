@@ -126,6 +126,7 @@ func parseLogic(feed *gofeed.Feed) (map[string]string, []M, error) {
 		if len(item.Enclosures) == 1 {
 			i[file] = strings.TrimSpace(item.Enclosures[0].URL)
 			i[format] = strings.TrimSpace(item.Enclosures[0].Type)
+			i[enclosureLength] = strings.TrimSpace(item.Enclosures[0].Length)
 		} else {
 			if len(item.Enclosures) == 0 {
 				// Enclosures is empty

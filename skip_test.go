@@ -425,3 +425,141 @@ func TestPlanDownloadSkipsIdenticalTitleOtherPodcastNotSkippedByRepeatRule(t *te
 		t.Errorf("expected no cross-podcast repeat skips, got %+v", skips)
 	}
 }
+
+func TestPlanDownloadSkipsNearDateTenRecordedPairs(t *testing.T) {
+	cases := []struct {
+		name      string
+		podcast   string
+		candTitle string
+		candPub   string
+		sibTitle  string
+		sibPub    string
+		wantSkip  bool
+	}{
+		{
+			name:      "Numbers of the Year Part One vs WS Part 1",
+			podcast:   "More or Less",
+			candTitle: "Numbers of the Year Part One",
+			candPub:   "2024-12-20T00:00:00Z",
+			sibTitle:  "WS More or Less: Numbers of the Year Part 1",
+			sibPub:    "2024-12-21T00:00:00Z",
+			wantSkip:  true,
+		},
+		{
+			name:      "Are Wildfires Really Burning More Land vs WS",
+			podcast:   "More or Less",
+			candTitle: "Are Wildfires Really Burning More Land?",
+			candPub:   "2023-08-01T00:00:00Z",
+			sibTitle:  "WS More or Less: Are Wildfires Really Burning More Land?",
+			sibPub:    "2023-08-04T00:00:00Z",
+			wantSkip:  true,
+		},
+		{
+			name:      "Should We Have Smaller Families case variant",
+			podcast:   "More or Less",
+			candTitle: "Should We Have Smaller Families To Save The Planet?",
+			candPub:   "2018-07-15T00:00:00Z",
+			sibTitle:  "Should we have smaller families to save the planet?",
+			sibPub:    "2018-07-23T00:00:00Z",
+			wantSkip:  true,
+		},
+		{
+			name:      "Women Oscars Bechdel Test vs WS",
+			podcast:   "More or Less",
+			candTitle: "Women, the Oscars and the Bechdel Test",
+			candPub:   "2019-02-20T00:00:00Z",
+			sibTitle:  "WS More or Less: Women, the Oscars and the Bechdel Test",
+			sibPub:    "2019-02-23T00:00:00Z",
+			wantSkip:  true,
+		},
+		{
+			name:      "Diet Coke Habit inside labelled WS multi-segment",
+			podcast:   "More or Less",
+			candTitle: "Diet Coke Habit",
+			candPub:   "2023-08-01T00:00:00Z",
+			sibTitle:  "WS More or Less: Diet Coke Habit; 'Contained' Wildfires",
+			sibPub:    "2023-08-04T00:00:00Z",
+			wantSkip:  true,
+		},
+		{
+			name:      "Does Eating Chocolate Make Your Brain Younger vs WS",
+			podcast:   "More or Less",
+			candTitle: "Does Eating Chocolate Make Your Brain Younger?",
+			candPub:   "2023-06-01T00:00:00Z",
+			sibTitle:  "WS More or Less: Does Eating Chocolate Make Your Brain Younger?",
+			sibPub:    "2023-06-02T00:00:00Z",
+			wantSkip:  true,
+		},
+		{
+			name:      "Climate Change vs WS MoreOrLess",
+			podcast:   "More or Less",
+			candTitle: "Climate Change",
+			candPub:   "2015-12-05T00:00:00Z",
+			sibTitle:  "WS MoreOrLess: Climate Change",
+			sibPub:    "2015-12-08T00:00:00Z",
+			wantSkip:  true,
+		},
+		{
+			name:      "Numbers of the Year 2025 case variant",
+			podcast:   "More or Less",
+			candTitle: "Numbers of the Year 2025",
+			candPub:   "2025-12-20T00:00:00Z",
+			sibTitle:  "Numbers of the year 2025",
+			sibPub:    "2025-12-24T00:00:00Z",
+			wantSkip:  true,
+		},
+		{
+			name:      "PPF+ Bonus Gerontocracy follow-up must download",
+			podcast:   "Past Present Future",
+			candTitle: "PPF+ Bonus: An Ageing World: The Problem of Gerontocracy – What’s the Cure?",
+			candPub:   "2026-10-01T00:00:00Z",
+			sibTitle:  "An Ageing World: The Problem of Gerontocracy",
+			sibPub:    "2026-09-30T00:00:00Z",
+			wantSkip:  false,
+		},
+		{
+			name:      "Capital Flows Softbank Special sequel must download",
+			podcast:   "Capital Flows and Asset Markets",
+			candTitle: "ASIA LEADS THE US - SOFTBANK SPECIAL",
+			candPub:   "2026-11-11T00:00:00Z",
+			sibTitle:  "ASIA LEADS THE US",
+			sibPub:    "2026-11-10T00:00:00Z",
+			wantSkip:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cands := []downloadCandidate{
+				{podcastTitle: tc.podcast, published: tc.sibPub, title: tc.sibTitle, episodeHash: "sib", guid: "g-sib", have: true},
+				{podcastTitle: tc.podcast, published: tc.candPub, title: tc.candTitle, episodeHash: "cand", guid: "g-cand", have: false},
+			}
+			skips := planDownloadSkips(cands)
+			_, gotSkip := skips["cand"]
+			if gotSkip != tc.wantSkip {
+				t.Fatalf("got skip=%v (skips=%+v), want %v", gotSkip, skips, tc.wantSkip)
+			}
+		})
+	}
+}
+
+func TestPlanDownloadSkipsBonusSameAndAdjacentDatesNotSkipped(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sibPub  string
+		candPub string
+	}{
+		{"same date (rule 3)", "2026-10-01T09:00:00Z", "2026-10-01T15:00:00Z"},
+		{"adjacent date (rule 3a)", "2026-10-01T09:00:00Z", "2026-10-02T09:00:00Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cands := []downloadCandidate{
+				{podcastTitle: "Past Present Future", published: tc.sibPub, title: "The Fall of Rome", episodeHash: "main", guid: "g-main", have: true},
+				{podcastTitle: "Past Present Future", published: tc.candPub, title: "PPF+ Bonus: The Fall of Rome", episodeHash: "bonus", guid: "g-bonus", have: false},
+			}
+			if skips := planDownloadSkips(cands); len(skips) != 0 {
+				t.Fatalf("expected bonus episode not to be skipped, got %+v", skips)
+			}
+		})
+	}
+}

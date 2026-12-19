@@ -364,10 +364,52 @@ func titleTransformation(s string) string {
 		}
 	}
 
+	if len(newStr) == 0 {
+		return "Untitled"
+	}
+
 	return strings.Join(newStr, "_")
 }
 
-// genScriptLine generate our wget shell command give a URL and filename
+// shellQuote wraps s in single quotes for POSIX /bin/sh, escaping any
+// embedded single quotes safely.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// genScriptLine generates a reference wget shell command given a URL and
+// filename, safely quoting both arguments for /bin/sh.
 func genScriptLine(url string, filename string) string {
-	return fmt.Sprintf("wget --no-clobber --continue --no-check-certificate --no-verbose '%s' -O '%s' && chmod 666 '%s'", url, filename, filename)
+	qURL := shellQuote(url)
+	qFile := shellQuote(filename)
+	return fmt.Sprintf("wget --no-check-certificate --no-verbose %s -O %s && chmod 666 %s", qURL, qFile, qFile)
+}
+
+var privateFeedAlbumSuffixRe = regexp.MustCompile(`(?i)\s*\((?:private feed|🔓)\s+for\s+[^)]*\)\s*$`)
+
+// normalizeAlbumTag strips trailing private-feed subscriber markers such as
+// "(private feed for ...)" or "(🔓 for ...)" when writing ID3 album tags,
+// leaving podcasts.title, filenames, and hashes untouched.
+func normalizeAlbumTag(album string) string {
+	trimmed := strings.TrimSpace(privateFeedAlbumSuffixRe.ReplaceAllString(album, ""))
+	if trimmed == "" {
+		return album
+	}
+	return trimmed
+}
+
+// appendAlert logs a warning to the standard logger (pods.log) and appends a
+// timestamped line to alerts.log in the working directory so rare operational
+// events such as podcast renames / private-feed downgrades stand out.
+func appendAlert(msg string) {
+	log.Printf("WARNING: %s", msg)
+	f, err := os.OpenFile(alertsFileName, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0666)
+	if err != nil {
+		log.Printf("WARNING: could not write to %s: %v", alertsFileName, err)
+		return
+	}
+	defer f.Close()
+	if _, err := fmt.Fprintf(f, "%s WARNING: %s\n", ts, msg); err != nil {
+		log.Printf("WARNING: could not write to %s: %v", alertsFileName, err)
+	}
 }

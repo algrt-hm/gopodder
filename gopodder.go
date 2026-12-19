@@ -28,6 +28,7 @@ import (
 const gopodder = "gopodder"
 const confFile = gopodder + ".conf"
 const dbFileName = gopodder + ".sqlite"
+const alertsFileName = "alerts.log"
 const confVarEnvName = "GOPODCONF"
 const pathVarEnvName = "GOPODDIR"
 const archivesVarEnvName = "GOPODDIR_ARCHIVES"
@@ -42,6 +43,7 @@ const feedURL = "feed_url"
 const episode = "episode"
 const file = "file"
 const format = "format"
+const enclosureLength = "enclosure_length"
 const guid = "guid"
 const published = "published"
 const updated = "updated"
@@ -382,7 +384,7 @@ func fetchDbEpisodeHashes(dbFile string) (dbHashSet, transformedTitlesSet mapset
 	ttToHashes = make(map[string]string)
 	hashesToTT = make(map[string]string)
 
-	db, err := sql.Open(sqlite3, dbFile)
+	db, err := openDB(dbFile)
 	checkErr(err)
 
 	if err == nil {
@@ -416,7 +418,7 @@ func fetchDbEpisodeHashes(dbFile string) (dbHashSet, transformedTitlesSet mapset
 func fetchLegacyURLHashMap(dbFile string) map[string]string {
 	urlHashToEpisodeHash := make(map[string]string)
 
-	db, err := sql.Open(sqlite3, dbFile)
+	db, err := openDB(dbFile)
 	checkErr(err)
 
 	if err == nil {
@@ -551,10 +553,6 @@ func seeWhatPodsWeAlreadyHave(dbFile string, scanPaths []string) mapset.Set {
 
 		fmt.Printf("%s (%s) (db hash %s)\n", title, tTitle, hash)
 
-		if len([]rune(tTitle)) == 0 {
-			log.Panic("No tTitle")
-		}
-
 		counter += 1
 		if counter > 5 {
 			fmt.Printf("And many more ...\n\n")
@@ -566,12 +564,10 @@ func seeWhatPodsWeAlreadyHave(dbFile string, scanPaths []string) mapset.Set {
 	return inDbNotInFileSet
 }
 
-// generateDownloadList generates download script based on the pods to download.
-// podcastsDir is the primary podcasts directory (and where download_pods.sh is
-// written). scanPaths is the full set of directories to scan when deciding
-// what's already downloaded — typically [podcastsDir, ...archives].
-// Returns true if there are podcasts to download, false otherwise.
-func generateDownloadList(podcastsDir string, scanPaths []string) bool {
+// planDownloads determines which episodes from the db need to be downloaded,
+// applying the archive registry, rotated-URL twin backstop, retitle skip rules
+// (skip.go), and the repeated-failure give-up rule (download_failures).
+func planDownloads(scanPaths []string) []plannedDownload {
 	hashes := seeWhatPodsWeAlreadyHave(dbFileName, scanPaths)
 
 	log.Println("Pods for download are")
@@ -583,7 +579,7 @@ func generateDownloadList(podcastsDir string, scanPaths []string) bool {
 	// this sensibly handles the case where the published tag is not provided in the feed
 	query := `SELECT podcast_title, IFNULL(published, first_seen), title, podcastname_episodename_hash, file_url_hash, file, IFNULL(guid, ''), IFNULL(first_seen, ''), IFNULL(last_seen, '') FROM episodes WHERE file != '' AND file IS NOT NULL;`
 
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	checkErr(err)
 
 	if err == nil {
@@ -592,9 +588,7 @@ func generateDownloadList(podcastsDir string, scanPaths []string) bool {
 
 	rows, err := db.Query(query)
 	checkErr(err)
-
-	filenames := make([]string, 0)
-	urls := make([]string, 0)
+	defer rows.Close()
 
 	// Twin backstop: episodes whose only surviving copy sits under an old
 	// hash (a rotated file URL, or a keeper the dedup script left legacy-
@@ -609,6 +603,7 @@ func generateDownloadList(podcastsDir string, scanPaths []string) bool {
 	// passes: first count distinct episodes per prefix, then skip only on
 	// prefixes with exactly one owner.
 	haveNamesMinusHash := fetchHaveNamesMinusHash(scanPaths)
+	failures := fetchDownloadFailures(dbFileName)
 
 	type episodeRow struct {
 		podcastTitle, published, title, episodeHash, file string
@@ -659,10 +654,11 @@ func generateDownloadList(podcastsDir string, scanPaths []string) bool {
 	retitleSkips := planDownloadSkips(skipCands)
 	skipRecords := make([]skippedEpisodeRecord, 0)
 
+	plan := make([]plannedDownload, 0)
 	twinsSkipped := 0
 	retitlesSkipped := 0
+	failuresSkipped := 0
 	for _, row := range episodeRows {
-		// If file_url_hash in hashes ...
 		if hashes.Contains(row.episodeHash) {
 			newFilename := buildNonInteractiveFilename(row.podcastTitle, row.title, row.published, row.episodeHash)
 			if nmh, ok := nameMinusHash(newFilename); ok && haveNamesMinusHash.Contains(nmh) && len(prefixOwners[nmh]) == 1 {
@@ -684,8 +680,22 @@ func generateDownloadList(podcastsDir string, scanPaths []string) bool {
 				})
 				continue
 			}
-			filenames = append(filenames, newFilename)
-			urls = append(urls, row.file)
+			curURLHash := md5Hex(row.file)
+			if f, ok := failures[row.episodeHash]; ok && f.attempts >= downloadMaxFailures && f.fileURLHash == curURLHash {
+				if verbose {
+					log.Printf("skipping %s: gave up after %d failures on current URL (%s)", newFilename, f.attempts, f.lastError)
+				}
+				failuresSkipped++
+				continue
+			}
+			plan = append(plan, plannedDownload{
+				episodeHash: row.episodeHash,
+				filename:    newFilename,
+				url:         row.file,
+				urlHash:     curURLHash,
+				podcast:     row.podcastTitle,
+				title:       row.title,
+			})
 		}
 	}
 
@@ -695,41 +705,53 @@ func generateDownloadList(podcastsDir string, scanPaths []string) bool {
 	if retitlesSkipped > 0 {
 		log.Printf("skipped %d episode(s) as retitle duplicates (recorded in skipped_episodes)", retitlesSkipped)
 	}
+	if failuresSkipped > 0 {
+		log.Printf("skipped %d episode(s) after %d+ definite download failures on current URL (recorded in download_failures)", failuresSkipped, downloadMaxFailures)
+	}
 	if err := recordSkippedEpisodes(skipRecords); err != nil {
 		log.Printf("warning: could not record skipped episodes: %v", err)
+	}
+
+	return plan
+}
+
+// writeDownloadScript prints the planned filenames and writes download_pods.sh
+// for reference, with shell-escaped quotes. Returns true if there is at least
+// one episode in plan.
+func writeDownloadScript(podcastsDir string, plan []plannedDownload) bool {
+	filenames := make([]string, 0, len(plan))
+	lines := make([]string, 0, len(plan))
+	for _, item := range plan {
+		filenames = append(filenames, item.filename)
+		lines = append(lines, genScriptLine(item.url, item.filename))
 	}
 
 	// some output to keep user informed
 	printSome(filenames)
 
-	// for anything that's in filenames but not in download_hopper_filenames we should
-	// put in the script
-
-	// slice of strings for the script lines
-	lines := make([]string, 0)
-	for i := range filenames {
-		lines = append(lines, genScriptLine(urls[i], filenames[i]))
-	}
-
 	if len(lines) == 0 {
 		fmt.Println("Nothing to add to the download script ...")
 		return false
-	} else {
-		fmt.Println("Lines being added to script are ...")
-		printSome(lines)
 	}
+	fmt.Println("Lines being added to script are ...")
+	printSome(lines)
 
-	// Then we scan for the files and add those that went into the script to the download_hopper table
-	// if they are in fact in the folder i.e. downloaded
 	filename := podcastsDir + "/download_pods.sh"
 	linesJoined := strings.Join(lines, "\n")
 
 	// Potential addition: permissions should probably be narrower
-	err = os.WriteFile(filename, []byte(linesJoined), 0666)
+	err := os.WriteFile(filename, []byte(linesJoined), 0666)
 	checkErr(err)
 
 	log.Printf("Written script to %s", filename)
 	return true
+}
+
+// generateDownloadList plans pending downloads and writes download_pods.sh for
+// reference. Returns true if there are podcasts to download, false otherwise.
+func generateDownloadList(podcastsDir string, scanPaths []string) bool {
+	plan := planDownloads(scanPaths)
+	return writeDownloadScript(podcastsDir, plan)
 }
 
 func buildNonInteractiveFilename(podcastTitle, episodeTitle, publishedOrFirstSeen, podcastHash string) string {
@@ -763,27 +785,18 @@ func stripTagsWithEyeD3(filename string, pythonInterpreterPath string, eyeD3Path
 	checkErr(err)
 }
 
-// runDownloadScript run the download script with the wget commands to download the pods
-func runDownloadScript(podcasts_dir string) {
-	cwd := getCwd()
-	if cwd != podcasts_dir {
-		fmt.Printf("Note: current working dir is %s, which is where the podcasts will be saved into\n", getCwd())
-		fmt.Printf("we assume the pod downloading script is in %s however\n", podcasts_dir)
-	}
-
-	cmd := exec.Command("/bin/sh", podcasts_dir+"/download_pods.sh")
-	cmd.Stdout = os.Stdout
-	// wget writes its progress output to stderr; route it to stdout so it's
-	// captured when stdout is redirected
-	cmd.Stderr = os.Stdout
-	err := cmd.Run()
-	checkErr(err)
-}
-
 // tagSinglePod tags the file at filename with the title and album metadata.
 // It returns an error rather than panicking so that one awkward file does not
-// bring down a whole batch of tagging
+// bring down a whole batch of tagging. Refuses files under minValidAudioBytes
+// so failed-download stubs are never stamped with an ID3 header.
 func tagSinglePod(filename string, title string, album string, pythonPath string, eyeD3Dir string) error {
+	info, err := os.Stat(filename)
+	if err != nil {
+		return fmt.Errorf("could not stat %s: %w", filename, err)
+	}
+	if info.Size() < minValidAudioBytes {
+		return fmt.Errorf("refusing to tag %s: file too small (%d bytes < %d)", filename, info.Size(), minValidAudioBytes)
+	}
 
 	// title tag is title
 	// album is podcast title
@@ -808,6 +821,7 @@ func tagSinglePod(filename string, title string, album string, pythonPath string
 	}
 
 	// If we get to here then we're writing
+	album = normalizeAlbumTag(album)
 	asciiTitle := cleanText(title, len(title))
 	asciiAlbum := cleanText(album, len(album))
 	asciiGenre := cleanText(genre, len(genre))
@@ -868,7 +882,7 @@ func tagThosePods(podcasts_dir string, pythonPath string, eyeD3Dir string) int {
 	;
 	`
 	// Open db
-	db, err := sql.Open(sqlite3, dbFileName)
+	db, err := openDB(dbFileName)
 	checkErr(err)
 	if err == nil {
 		defer db.Close()
@@ -877,41 +891,65 @@ func tagThosePods(podcasts_dir string, pythonPath string, eyeD3Dir string) int {
 	rows, err := db.Query(query)
 	checkErr(err)
 
-	// If it is, update last_seen
-	// count tracks the number of rows / loop iterations
-	var count int = 0
+	// Read the whole work list and close the cursor BEFORE tagging anything.
+	// An open cursor holds a shared lock on the db, and a tagging pass over a
+	// big batch runs for minutes; while it was held, any other gopodder
+	// process (a cron run starting up, say) failed with "database is locked"
+	// once its busy timeout ran out — the 2026-12-12 16:00 panic.
+	type untaggedFile struct {
+		filename      sql.NullString
+		podcast_title string
+		title         string
+	}
+	untagged := make([]untaggedFile, 0)
 	for rows.Next() {
 		var ns_filename, ns_podcast_title, ns_title, ns_description sql.NullString
 		err = rows.Scan(&ns_filename, &ns_podcast_title, &ns_title, &ns_description)
 		checkErr(err)
+		untagged = append(untagged, untaggedFile{ns_filename, ns_podcast_title.String, ns_title.String})
+	}
+	checkErr(rows.Err())
+	checkErr(rows.Close())
 
-		filename := ns_filename.String
-		podcast_title := ns_podcast_title.String
-		title := ns_title.String
-		log.Printf("%s: %s / %s", filename, podcast_title, title)
+	// count tracks the number of files tagged
+	var count int = 0
+	for _, u := range untagged {
+		filename := u.filename.String
+		log.Printf("%s: %s / %s", filename, u.podcast_title, u.title)
 
 		// Tag 'em; if one file can't be tagged, log it and carry on with the
 		// rest. tagged_at is left null so it'll be retried next time around
-		if err := tagSinglePod(filename, title, podcast_title, pythonPath, eyeD3Dir); err != nil {
+		if err := tagSinglePod(filename, u.title, u.podcast_title, pythonPath, eyeD3Dir); err != nil {
 			log.Printf("Skipping %s: %s", filename, err)
 			continue
 		}
 		count += 1
 		// Set of filenames we need to update in the db
-		filenames_set.Add(ns_filename)
+		filenames_set.Add(u.filename)
 	}
 
 	log.Printf("Been through tagging on %d files", count)
 
 	if count > 0 {
-		// Timestamp the tagged_at column in the download table
-		for _, ind_filename := range filenames_set.ToSlice() {
-			stmt, err := db.Prepare(`
-				UPDATE downloads SET tagged_at = ?
-				WHERE filename = ?
-				;`)
-			checkErr(err)
+		// Timestamp the tagged_at column in the download table in a single
+		// transaction with one prepared statement.
+		tx, err := db.Begin()
+		checkErr(err)
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
 
+		stmt, err := tx.Prepare(`
+			UPDATE downloads SET tagged_at = ?
+			WHERE filename = ?
+			;`)
+		checkErr(err)
+		defer stmt.Close()
+
+		for _, ind_filename := range filenames_set.ToSlice() {
 			res, err := stmt.Exec(ts, ind_filename)
 			checkErr(err)
 
@@ -922,6 +960,9 @@ func tagThosePods(podcasts_dir string, pythonPath string, eyeD3Dir string) int {
 				log.Panic("More than one row affected which should not happen")
 			}
 		}
+
+		checkErr(tx.Commit())
+		committed = true
 
 		// Done message
 		if podcasts_dir != cwd {
@@ -988,13 +1029,11 @@ func parseThem(conf_file_path string) {
 
 	// One shared DB handle for the whole parse. The consumer below is the only
 	// writer, so cap the pool at a single connection (no SQLite lock contention)
-	// and set a busy timeout as cheap insurance.
-	db, err := sql.Open(sqlite3, dbFileName)
+	// and set a busy timeout via openDB.
+	db, err := openDB(dbFileName)
 	checkErr(err)
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`PRAGMA busy_timeout = 5000;`)
-	checkErr(err)
 
 	// Single consumer => DB writes stay serialized, identical to before.
 	for r := range results {
@@ -1045,7 +1084,7 @@ func latestPodsFromDb(path string) {
 
 	newDbFileName := path + "/" + dbFileName
 
-	db, err := sql.Open(sqlite3, newDbFileName)
+	db, err := openDB(newDbFileName)
 	checkErr(err)
 
 	if err == nil {
@@ -1214,6 +1253,11 @@ Typical use:
 	                            episode hash), which changes the filename
 	                            prefix and so hides them from the twin pass.
 	--dedup-guid-delete         Apply it.
+	--prune-stubs               Dry run: classify <4 KB failed-download stubs
+	                            in the primary podcasts dir into sibling-
+	                            backed (A), live-feed (B), and gone (C).
+	--prune-stubs-delete        Apply it (deletes A/B stubs; tries C once
+	                            and retires definite refusals).
 
 Note:
 	Will look in %s for configuration file (set $GOPODCONF to change);
@@ -1231,7 +1275,7 @@ Note:
 	// Create flag(s)
 	parseOptPtr := parser.Flag("p", "parse", &argparse.Options{Required: false, Help: "Parse podcast feeds"})
 	seeOptPtr := parser.Flag("s", "see", &argparse.Options{Required: false, Help: "See what pods we already have and write script"})
-	downloadPods := parser.Flag("d", "download", &argparse.Options{Required: false, Help: "Download pods from script written with -s/--see"})
+	downloadPods := parser.Flag("d", "download", &argparse.Options{Required: false, Help: "Download pending pods into current working dir"})
 	postDlUpdate := parser.Flag("u", "update", &argparse.Options{Required: false, Help: "Update db for what we have downloaded"})
 	tagPods := parser.Flag("t", "tag", &argparse.Options{Required: false, Help: "Tag freshly downloaded pods"})
 	doAll := parser.Flag("a", "all", &argparse.Options{Required: false, Help: "Same as -psdut"})
@@ -1250,6 +1294,8 @@ Note:
 	dedupRetitlesDeleteOpt := parser.Flag("", "dedup-retitles-delete", &argparse.Options{Required: false, Help: "Apply the --dedup-retitles plan"})
 	dedupGuidOpt := parser.Flag("", "dedup-guid", &argparse.Options{Required: false, Help: "Dry run: plan merging duplicate copies of episodes a feed retitled (same guid, different episode hash)"})
 	dedupGuidDeleteOpt := parser.Flag("", "dedup-guid-delete", &argparse.Options{Required: false, Help: "Apply the --dedup-guid plan"})
+	pruneStubsOpt := parser.Flag("", "prune-stubs", &argparse.Options{Required: false, Help: "Dry run: classify <4 KB failed-download stubs in primary podcasts dir"})
+	pruneStubsDeleteOpt := parser.Flag("", "prune-stubs-delete", &argparse.Options{Required: false, Help: "Apply the --prune-stubs plan"})
 	annotateConfOpt := parser.Flag("", "annotate-conf", &argparse.Options{Required: false, Help: "Insert or update a comment line above each URL in the config file with the podcast's title"})
 
 	// Parser for shell args
@@ -1339,6 +1385,10 @@ Note:
 		checkErr(runDedupGuid(scanPaths, *dedupGuidDeleteOpt))
 		return
 	}
+	if *pruneStubsOpt || *pruneStubsDeleteOpt {
+		checkErr(runPruneStubs(scanPaths, *pruneStubsDeleteOpt))
+		return
+	}
 	if *annotateConfOpt {
 		annotateConf(confFilePath)
 		return
@@ -1360,9 +1410,10 @@ Note:
 
 	if *doAll {
 		parseThem(confFilePath)
-		hasDownloads := generateDownloadList(podcastsDir, scanPaths)
-		if hasDownloads {
-			runDownloadScript(podcastsDir)
+		plan := planDownloads(scanPaths)
+		writeDownloadScript(podcastsDir, plan)
+		if len(plan) > 0 {
+			downloadPlannedPods(podcastsDir, plan)
 		}
 		// Reconcile and tag on every run, not just runs that downloaded
 		// something: a batch interrupted part-way through tagging would
@@ -1380,7 +1431,10 @@ Note:
 		}
 
 		if *downloadPods {
-			runDownloadScript(podcastsDir)
+			plan := planDownloads(scanPaths)
+			if len(plan) > 0 {
+				downloadPlannedPods(podcastsDir, plan)
+			}
 		}
 
 		if *postDlUpdate {
